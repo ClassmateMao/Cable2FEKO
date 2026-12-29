@@ -35,7 +35,9 @@ from cable2feko import APP_AUTHOR, APP_NAME, APP_TITLE, APP_VERSION
 from cable2feko.core.exporter import (
     downsample_branches,
     export_branches_ascii,
+    export_feko_lua,
     get_scale_factor,
+    transform_branches,
 )
 from cable2feko.core.topology import (
     build_topology,
@@ -186,7 +188,51 @@ class MainWindow(QMainWindow):
         unit_row.addWidget(self.combo_tgt, 1)
         export_layout.addLayout(unit_row)
 
-        delim_row = QHBoxLayout()
+        # Export format switcher (Lua default for FEKO 2022.2 one-click import)
+        fmt_row = QHBoxLayout()
+        fmt_row.setSpacing(10)
+        lbl_fmt = QLabel("导出格式:")
+        lbl_fmt.setObjectName("sectionTitle")
+        fmt_row.addWidget(lbl_fmt)
+        self.radio_fmt_lua = QRadioButton("CADFEKO 脚本 (.lua)")
+        self.radio_fmt_txt = QRadioButton("ASCII 点阵 (.txt)")
+        self.radio_fmt_lua.setChecked(True)
+        self.fmt_group = QButtonGroup(self)
+        self.fmt_group.addButton(self.radio_fmt_lua)
+        self.fmt_group.addButton(self.radio_fmt_txt)
+        self.radio_fmt_lua.toggled.connect(self._on_export_format_changed)
+        fmt_row.addWidget(self.radio_fmt_lua)
+        fmt_row.addWidget(self.radio_fmt_txt)
+        fmt_row.addStretch()
+        export_layout.addLayout(fmt_row)
+
+        # Lua-specific options
+        self.widget_lua_opts = QWidget()
+        lua_opts_layout = QVBoxLayout(self.widget_lua_opts)
+        lua_opts_layout.setContentsMargins(0, 0, 0, 0)
+        lua_opts_layout.setSpacing(6)
+        lua_mode_row = QHBoxLayout()
+        lua_mode_row.setSpacing(6)
+        lbl_lua_mode = QLabel("对象类型:")
+        lbl_lua_mode.setObjectName("sectionTitle")
+        self.combo_lua_mode = QComboBox()
+        self.combo_lua_mode.setView(QListView())
+        self.combo_lua_mode.setMinimumHeight(30)
+        self.combo_lua_mode.addItem("CablePath (线束路径)", "cable_path")
+        self.combo_lua_mode.addItem("Polyline (几何折线)", "polyline")
+        self.combo_lua_mode.addItem("两者同时创建", "both")
+        lua_mode_row.addWidget(lbl_lua_mode)
+        lua_mode_row.addWidget(self.combo_lua_mode, 1)
+        lua_opts_layout.addLayout(lua_mode_row)
+        lbl_lua_note = QLabel("脚本将直接追加导入当前已打开的 FEKO 工程。")
+        lbl_lua_note.setObjectName("mutedHint")
+        lua_opts_layout.addWidget(lbl_lua_note)
+        export_layout.addWidget(self.widget_lua_opts)
+
+        # TXT-specific options
+        self.widget_txt_opts = QWidget()
+        delim_row = QHBoxLayout(self.widget_txt_opts)
+        delim_row.setContentsMargins(0, 0, 0, 0)
         delim_row.setSpacing(10)
         lbl_delim = QLabel("分隔符:")
         lbl_delim.setObjectName("sectionTitle")
@@ -203,23 +249,31 @@ class MainWindow(QMainWindow):
         delim_row.addWidget(self.radio_comma)
         delim_row.addWidget(self.radio_space)
         delim_row.addStretch()
-        export_layout.addLayout(delim_row)
+        self.widget_txt_opts.hide()
+        export_layout.addWidget(self.widget_txt_opts)
 
         self.export_card = export_card
         self.export_card.setEnabled(False)
         left_layout.addWidget(export_card)
 
-        self.btn_export = QPushButton("导出勾选分支为 TXT")
+        self.btn_export = QPushButton("导出 CADFEKO 脚本 (.lua)")
         self.btn_export.setObjectName("exportButton")
         self.btn_export.setCursor(Qt.PointingHandCursor)
         self.btn_export.setEnabled(False)
-        self.btn_export.clicked.connect(self.export_ascii)
+        self.btn_export.clicked.connect(self.export_output)
         left_layout.addWidget(self.btn_export)
 
         # Footer
         footer_row = QHBoxLayout()
-        lbl_author = QLabel(f"© 2026 Developed by {APP_AUTHOR}")
+        lbl_author = QLabel(
+            '© 2025–2026 Developed by '
+            f'<a href="https://github.com/ClassmateMao/Cable2FEKO" '
+            f'style="color: #64748B; text-decoration: none; font-weight: 600;">{APP_AUTHOR}</a>'
+        )
         lbl_author.setObjectName("mutedHint")
+        lbl_author.setOpenExternalLinks(True)
+        lbl_author.setCursor(Qt.PointingHandCursor)
+        lbl_author.setToolTip("打开 GitHub 仓库: https://github.com/ClassmateMao/Cable2FEKO")
         btn_about = QPushButton("关于工具")
         btn_about.setObjectName("linkButton")
         btn_about.setCursor(Qt.PointingHandCursor)
@@ -536,10 +590,96 @@ class MainWindow(QMainWindow):
         v_layout.addWidget(self.cb_show_nodes)
 
         layout.addWidget(view_card)
+
+        # Optional coordinate alignment card (syncs with 3D preview & TXT/LUA export)
+        self.card_align = QFrame()
+        self.card_align.setObjectName("softCard")
+        self.card_align.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        a_layout = QVBoxLayout(self.card_align)
+        a_layout.setContentsMargins(12, 12, 12, 12)
+        a_layout.setSpacing(8)
+
+        a_hdr = QHBoxLayout()
+        lbl_align = QLabel("坐标偏移与对齐 (可选)")
+        lbl_align.setObjectName("sectionTitle")
+        btn_reset_align = QPushButton("重置为 0")
+        btn_reset_align.setObjectName("miniButton")
+        btn_reset_align.clicked.connect(self._reset_alignment)
+        a_hdr.addWidget(lbl_align)
+        a_hdr.addStretch()
+        a_hdr.addWidget(btn_reset_align)
+        a_layout.addLayout(a_hdr)
+
+        rot_row = QHBoxLayout()
+        rot_row.setSpacing(8)
+        lbl_rot = QLabel("绕 X 轴旋转:")
+        lbl_rot.setMinimumWidth(78)
+        self.combo_rot_x = QComboBox()
+        self.combo_rot_x.setView(QListView())
+        self.combo_rot_x.setMinimumHeight(30)
+        self.combo_rot_x.addItem("0° (保持原始朝向)", 0)
+        self.combo_rot_x.addItem("+90° (Y-Up → Z-Up)", 90)
+        self.combo_rot_x.addItem("-90° (Z-Up → Y-Up)", -90)
+        self.combo_rot_x.addItem("180°", 180)
+        self.combo_rot_x.currentIndexChanged.connect(lambda _i: self._on_alignment_changed())
+        rot_row.addWidget(lbl_rot)
+        rot_row.addWidget(self.combo_rot_x, 1)
+        a_layout.addLayout(rot_row)
+
+        self.spin_off_x = self._make_offset_spinbox()
+        self.spin_off_y = self._make_offset_spinbox()
+        self.spin_off_z = self._make_offset_spinbox()
+        for axis_label, spin in [("ΔX 偏移:", self.spin_off_x), ("ΔY 偏移:", self.spin_off_y), ("ΔZ 偏移:", self.spin_off_z)]:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            lbl = QLabel(axis_label)
+            lbl.setMinimumWidth(78)
+            row.addWidget(lbl)
+            row.addWidget(spin, 1)
+            a_layout.addLayout(row)
+
+        lbl_align_tip = QLabel("偏移量单位与底部“目标导出单位”一致，会同步作用于 3D 预览及导出的 TXT / Lua 文件。")
+        lbl_align_tip.setObjectName("mutedHint")
+        lbl_align_tip.setWordWrap(True)
+        lbl_align_tip.setMinimumHeight(32)
+        lbl_align_tip.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        a_layout.addWidget(lbl_align_tip)
+
+        self.card_align.setEnabled(False)
+        layout.addWidget(self.card_align)
         layout.addStretch(1)
 
         scroll.setWidget(page)
         return scroll
+
+    def _make_offset_spinbox(self) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setMinimumHeight(30)
+        spin.setDecimals(4)
+        spin.setRange(-1_000_000.0, 1_000_000.0)
+        spin.setSingleStep(1.0)
+        spin.setValue(0.0)
+        spin.valueChanged.connect(lambda _v: self._on_alignment_changed())
+        return spin
+
+    def _reset_alignment(self):
+        self.combo_rot_x.blockSignals(True)
+        self.combo_rot_x.setCurrentIndex(0)
+        self.combo_rot_x.blockSignals(False)
+        for sp in (self.spin_off_x, self.spin_off_y, self.spin_off_z):
+            sp.blockSignals(True)
+            sp.setValue(0.0)
+            sp.blockSignals(False)
+        self._on_alignment_changed()
+
+    def _on_alignment_changed(self):
+        self._sync_viewport(auto_fit=False)
+
+    def _on_export_format_changed(self):
+        is_lua = self.radio_fmt_lua.isChecked()
+        self.widget_lua_opts.setVisible(is_lua)
+        self.widget_txt_opts.setVisible(not is_lua)
+        self._update_export_button()
 
     # ================= Drag & Drop Support =================
     def dragEnterEvent(self, event):
@@ -773,10 +913,17 @@ class MainWindow(QMainWindow):
     def _update_export_button(self):
         checked_count = sum(1 for c in self.branch_checked if c)
         self.btn_export.setEnabled(checked_count > 0)
-        if checked_count > 0:
-            self.btn_export.setText(f"导出勾选分支为 TXT  ({checked_count} 条)")
+        is_lua = self.radio_fmt_lua.isChecked()
+        if is_lua:
+            if checked_count > 0:
+                self.btn_export.setText(f"导出 CADFEKO 脚本 (.lua)  ({checked_count} 条)")
+            else:
+                self.btn_export.setText("导出 CADFEKO 脚本 (.lua)")
         else:
-            self.btn_export.setText("导出勾选分支为 TXT")
+            if checked_count > 0:
+                self.btn_export.setText(f"导出勾选分支为 TXT  ({checked_count} 条)")
+            else:
+                self.btn_export.setText("导出勾选分支为 TXT")
 
     def _update_file_summary(self):
         total_orig = sum(len(b) for b in self.original_branches)
@@ -848,11 +995,24 @@ class MainWindow(QMainWindow):
         self._update_file_summary()
         self._sync_viewport(auto_fit=auto_fit)
 
-    def _sync_viewport(self, auto_fit: bool = False):
+    def _get_transform_params(self):
         scale, tgt_unit = self._get_current_scale()
+        rot_x = int(self.combo_rot_x.currentData() or 0)
+        offset = (
+            self.spin_off_x.value(),
+            self.spin_off_y.value(),
+            self.spin_off_z.value(),
+        )
+        return scale, tgt_unit, rot_x, offset
+
+    def _sync_viewport(self, auto_fit: bool = False):
+        scale, tgt_unit, rot_x, offset = self._get_transform_params()
+        display_branches = transform_branches(
+            self.branches, scale=scale, rot_x_deg=rot_x, offset=offset
+        )
         self.viewport.set_scene(
-            self.branches,
-            scale=scale,
+            display_branches,
+            scale=1.0,
             unit=tgt_unit,
             visible_mask=self.branch_checked,
             active_idx=self.active_branch_idx,
@@ -877,6 +1037,7 @@ class MainWindow(QMainWindow):
         self.btn_export.setEnabled(False)
         self.card_nodes.setEnabled(False)
         self.card_topo.setEnabled(False)
+        self.card_align.setEnabled(False)
         self.card_layers.hide()
         self.list_branches.clear()
         self.list_layers.clear()
@@ -926,6 +1087,7 @@ class MainWindow(QMainWindow):
         self.export_card.setEnabled(True)
         self.card_nodes.setEnabled(True)
         self.card_topo.setEnabled(True)
+        self.card_align.setEnabled(True)
         self._update_export_button()
 
         self._populate_layers()
@@ -956,6 +1118,71 @@ class MainWindow(QMainWindow):
         self.viewport.set_active_branch(index)
 
     # ================= Export =================
+    def export_output(self):
+        if self.radio_fmt_lua.isChecked():
+            self.export_lua()
+        else:
+            self.export_ascii()
+
+    def _show_export_success(self, title_msg: str, out_dir: str):
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Information)
+        msg.setWindowTitle("导出成功")
+        msg.setText(title_msg)
+        msg.setInformativeText(f"输出目录: {out_dir}")
+        btn_open = msg.addButton("打开输出文件夹", QMessageBox.ActionRole)
+        msg.addButton("确定", QMessageBox.AcceptRole)
+        msg.exec()
+        if msg.clickedButton() == btn_open:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(out_dir))
+
+    def export_lua(self):
+        selected_indices = [
+            i for i, checked in enumerate(self.branch_checked) if checked and i < len(self.branches)
+        ]
+        if not selected_indices:
+            QMessageBox.warning(self, "提示", "请至少勾选一条需要导出的分支。")
+            return
+
+        default_name = "cable_harness.lua"
+        if self.current_file_path:
+            stem = os.path.splitext(os.path.basename(self.current_file_path))[0]
+            default_name = f"{stem}_feko.lua"
+
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, "保存 CADFEKO Lua 脚本", default_name, "Lua Script (*.lua)"
+        )
+        if not save_path:
+            return
+
+        scale, tgt_unit, rot_x, offset = self._get_transform_params()
+        transformed = transform_branches(
+            [self.branches[i] for i in selected_indices],
+            scale=scale,
+            rot_x_deg=rot_x,
+            offset=offset,
+        )
+        export_names = [self.branch_names[i] for i in selected_indices]
+        mode = self.combo_lua_mode.currentData() or "cable_path"
+
+        try:
+            written_path = export_feko_lua(
+                transformed,
+                save_path,
+                unit=tgt_unit,
+                branch_names=export_names,
+                mode=mode,
+                offset=(0.0, 0.0, 0.0),
+            )
+            out_dir = os.path.dirname(os.path.abspath(written_path))
+            self._show_export_success(
+                f"已生成 CADFEKO Lua 脚本（{len(transformed)} 条分支，单位: {tgt_unit}）。\n"
+                "在 CADFEKO 中通过 Script → Run script 运行即可一键导入。",
+                out_dir,
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"导出 Lua 脚本失败:\n{e}")
+
     def export_ascii(self):
         selected_indices = [
             i for i, checked in enumerate(self.branch_checked) if checked and i < len(self.branches)
@@ -970,7 +1197,7 @@ class MainWindow(QMainWindow):
         if not save_path:
             return
 
-        scale, tgt_unit = self._get_current_scale()
+        scale, tgt_unit, rot_x, offset = self._get_transform_params()
         delimiter = (
             ","
             if self.radio_comma.isChecked()
@@ -979,23 +1206,21 @@ class MainWindow(QMainWindow):
             else " "
         )
 
-        export_branches = [self.branches[i] for i in selected_indices]
+        export_branches = transform_branches(
+            [self.branches[i] for i in selected_indices],
+            scale=scale,
+            rot_x_deg=rot_x,
+            offset=offset,
+        )
         export_names = [self.branch_names[i] for i in selected_indices]
 
         try:
             written = export_branches_ascii(
-                export_branches, save_path, scale, delimiter, branch_names=export_names
+                export_branches, save_path, scale=1.0, delimiter=delimiter, branch_names=export_names
             )
             out_dir = os.path.dirname(os.path.abspath(written[0]))
-            msg = QMessageBox(self)
-            msg.setIcon(QMessageBox.Information)
-            msg.setWindowTitle("导出成功")
-            msg.setText(f"成功导出 {len(written)} 个 TXT 文件（单位: {tgt_unit}）。")
-            msg.setInformativeText(f"输出目录: {out_dir}")
-            btn_open = msg.addButton("打开输出文件夹", QMessageBox.ActionRole)
-            msg.addButton("确定", QMessageBox.AcceptRole)
-            msg.exec()
-            if msg.clickedButton() == btn_open:
-                QDesktopServices.openUrl(QUrl.fromLocalFile(out_dir))
+            self._show_export_success(
+                f"成功导出 {len(written)} 个 TXT 文件（单位: {tgt_unit}）。", out_dir
+            )
         except Exception as e:
             QMessageBox.critical(self, "错误", f"导出文件失败:\n{e}")

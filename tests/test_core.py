@@ -16,9 +16,12 @@ from cable2feko.core import (
     calc_branch_length,
     detect_cad_unit,
     downsample_branches,
+    export_feko_lua,
     parse_cad_file,
     parse_dxf_records,
     rdp_simplify,
+    sanitize_feko_label,
+    transform_branches,
 )
 
 DXF_DIR = os.path.join(ROOT_DIR, "tests", "samples", "dxf")
@@ -167,6 +170,51 @@ def test_unit_detection() -> None:
             os.remove(tmp_dxf)
 
 
+def test_transform_and_lua_export() -> None:
+    import tempfile
+
+    # 90 deg rotation around X converts Y-Up (0, 10, 0) -> Z-Up (0, 0, 10)
+    raw = [[(1.0, 10.0, 0.0), (1.0, 20.0, 5.0)]]
+    t_pts = transform_branches(raw, scale=2.0, rot_x_deg=90, offset=(10.0, 20.0, 30.0))
+    assert t_pts[0][0] == (12.0, 20.0, 50.0)
+    assert t_pts[0][1] == (12.0, 10.0, 70.0)
+
+    # Label sanitization
+    assert sanitize_feko_label("Main Trunk #1", "Branch_1") == "Main_Trunk_1"
+    assert sanitize_feko_label("分支 1", "Branch_1") == "B_1"
+    assert sanitize_feko_label("纯中文", "Branch_2") == "Branch_2"
+
+    # Lua script generation
+    branches = [
+        [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)],
+        [(0.0, 10.0, 0.0), (100.0, 10.0, 0.0), (0.0, 10.0, 0.0)],
+    ]
+    with tempfile.NamedTemporaryFile(suffix=".lua", delete=False) as tmp:
+        tmp_lua = tmp.name
+    try:
+        export_feko_lua(
+            branches,
+            tmp_lua,
+            unit="cm",
+            branch_names=["Main Trunk", "Main Trunk"],
+            mode="cable_path",
+            offset=(1.5, -2.0, 3.0),
+        )
+        with open(tmp_lua, "r", encoding="utf-8") as f:
+            lua = f.read()
+        assert 'local MODE = "cable_path"' in lua
+        assert "CREATE_NEW_PROJECT" not in lua
+        assert "local project = app.Project" in lua
+        assert "cf.Enums.ModelUnitEnum.Centimetres" in lua
+        assert "local OFFSET_X = 1.500000" in lua
+        assert 'label = "Main_Trunk"' in lua
+        assert 'label = "Main_Trunk_2"' in lua
+        assert ".X" not in lua and ".Y" not in lua and ".Z" not in lua
+        assert "cf.Point(p[1], p[2], p[3])" in lua
+    finally:
+        os.remove(tmp_lua)
+
+
 def main() -> None:
     tests = [
         test_dxf_01_entities_and_bulge,
@@ -179,6 +227,7 @@ def main() -> None:
         test_step_03_short_branches_preserved,
         test_true_duplicate_dedup,
         test_unit_detection,
+        test_transform_and_lua_export,
     ]
     for fn in tests:
         fn()
