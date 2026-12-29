@@ -1,0 +1,72 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Test, Build EXE & Publish Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install dependencies and Nuitka
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt nuitka==4.4.4
+
+      - name: Run core unit tests
+        run: python tests/test_core.py
+
+      - name: Build Cable2FEKO.exe with Nuitka
+        run: |
+          python -m nuitka `
+            --standalone `
+            --onefile `
+            --windows-console-mode=disable `
+            --enable-plugin=pyside6 `
+            --include-package=cable2feko `
+            --include-data-dir=assets=assets `
+            --windows-icon-from-ico=assets/icon.ico `
+            --nofollow-import-to=matplotlib,tkinter,PySide6.QtWebEngineCore,PySide6.QtWebEngineWidgets,PySide6.QtWebEngineQuick,PySide6.QtPdf,PySide6.QtPdfWidgets,PySide6.QtMultimedia,PySide6.QtMultimediaWidgets,PySide6.Qt3DCore,PySide6.QtSql,PySide6.QtQuick,PySide6.QtQml `
+            --output-dir=dist `
+            --output-filename=Cable2FEKO.exe `
+            --remove-output `
+            --assume-yes-for-downloads `
+            main.py
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cable2FEKO-windows-x64
+          path: dist/Cable2FEKO.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Cable2FEKO.exe
+          generate_release_notes: true
+          body: |
+            ## Cable2FEKO ${{ github.ref_name }}
+
+            面向 FEKO 电磁仿真前处理的轻量化三维线缆路径提取工具，支持从 CAD（DXF / STEP）模型自动重建线缆拓扑分支并导出 ASCII 坐标点阵。
+
+            ### 系统要求
+            - **EXE 可执行程序**：仅支持 **Windows 10 / Windows 11 (64-bit)**（基于 Python 3.10+ 与新版 CadQuery / OpenCASCADE 运行时，不支持 Windows 7）。
+            - 双击 `Cable2FEKO.exe` 即可运行，无需安装 Python 环境。

@@ -1,0 +1,11 @@
+Cable2FEKO
+Copyright 2026 ALiang
+
+This product includes software developed by ALiang
+(https://github.com/ClassmateMao/Cable2FEKO).
+
+Key third-party dependencies:
+- PySide6 (Qt for Python) — LGPL-3.0
+- CadQuery — Apache-2.0
+- ezdxf — MIT
+- NumPy — BSD-3-Clause

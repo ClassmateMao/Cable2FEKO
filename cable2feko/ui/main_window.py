@@ -1,60 +1,82 @@
 import os
+from typing import List
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont, QIcon
-from PyQt5.QtWidgets import (
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QListView,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
-from matplotlib.figure import Figure
 
-from cable2feko import APP_AUTHOR, APP_TITLE
+from cable2feko import APP_AUTHOR, APP_NAME, APP_TITLE, APP_VERSION
 from cable2feko.core.exporter import (
     downsample_branches,
     export_branches_ascii,
     get_scale_factor,
 )
-from cable2feko.core.topology import calc_branch_length
+from cable2feko.core.topology import (
+    build_topology,
+    calc_branch_length,
+    default_snap_tolerance,
+)
 from cable2feko.ui.about_dialog import AboutDialog
-from cable2feko.ui.styles import APP_STYLESHEET, configure_matplotlib_fonts
+from cable2feko.ui.styles import APP_STYLESHEET
+from cable2feko.ui.viewport3d import Viewport3DWidget
 from cable2feko.utils.paths import resource_path
 from cable2feko.workers.parse_worker import ParsingWorker
 
+_SUPPORTED_EXTS = {".dxf", ".stp", ".step"}
+
 
 class MainWindow(QMainWindow):
-    """Main application window for Cable2FEKO."""
+    """Main application window for Cable2FEKO (PySide6 / Qt 6)."""
 
     def __init__(self):
         super().__init__()
-        configure_matplotlib_fonts()
 
         self.setWindowTitle(APP_TITLE)
-        self.resize(1300, 850)
+        self.resize(1380, 880)
+        self.setAcceptDrops(True)
 
         icon_path = resource_path(os.path.join("assets", "icon.png"))
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
 
-        self.original_branches = []  # 原始 100% 高密度点阵
-        self.branches = []  # 抽稀后用于显示与导出的点阵
+        self.current_file_path: str = ""
+        self.unit_note: str = ""
+        self.raw_records = []  # EdgeRecord(layer, points) list
+        self.layers: List[str] = []
+        self.file_type: str = ""
+
+        # Branch state
+        self._base_branches = []  # Unmodified topology output (for restore)
+        self.original_branches = []  # Active working branches (after delete/reverse)
+        self.branches = []  # RDP-downsampled branches matching original_branches
+        self.branch_names: List[str] = []
+        self.branch_checked: List[bool] = []
         self.active_branch_idx = -1
         self.worker = None
 
@@ -65,201 +87,742 @@ class MainWindow(QMainWindow):
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
         main_layout = QHBoxLayout(main_widget)
-        main_layout.setContentsMargins(15, 15, 15, 15)
+        main_layout.setContentsMargins(12, 12, 12, 12)
 
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
         main_layout.addWidget(splitter)
 
-        bold_font = QFont()
-        bold_font.setBold(True)
-        bold_font.setPointSize(11)
-
+        # ================= Left Control Panel =================
         left_panel = QFrame()
-        left_panel.setStyleSheet("background-color: #FFFFFF; border-radius: 8px;")
-        left_panel.setMinimumWidth(360)
+        left_panel.setObjectName("sidePanel")
+        left_panel.setMinimumWidth(380)
+        left_panel.setMaximumWidth(460)
 
         left_layout = QVBoxLayout(left_panel)
-        left_layout.setContentsMargins(15, 15, 15, 15)
+        left_layout.setContentsMargins(14, 14, 14, 12)
+        left_layout.setSpacing(10)
 
-        self.btn_import = QPushButton("导入 CAD 模型 (DXF/STP)")
-        self.btn_import.setFixedHeight(50)
-        self.btn_import.setFont(bold_font)
+        # 1) Brand Header + Import CTA
+        header_row = QHBoxLayout()
+        header_row.setSpacing(8)
+        lbl_brand = QLabel(APP_NAME)
+        lbl_brand.setObjectName("brandTitle")
+        lbl_ver = QLabel(f"v{APP_VERSION}")
+        lbl_ver.setObjectName("versionBadge")
+        header_row.addWidget(lbl_brand)
+        header_row.addWidget(lbl_ver)
+        header_row.addStretch()
+        lbl_sub = QLabel("FEKO 线缆路径提取")
+        lbl_sub.setObjectName("mutedHint")
+        header_row.addWidget(lbl_sub)
+        left_layout.addLayout(header_row)
+
+        self.btn_import = QPushButton("导入 CAD 模型  (DXF / STP)")
+        self.btn_import.setObjectName("primaryButton")
+        self.btn_import.setCursor(Qt.PointingHandCursor)
         self.btn_import.clicked.connect(self.import_file)
         left_layout.addWidget(self.btn_import)
 
+        # Loaded file summary pill
+        self.file_badge = QFrame()
+        self.file_badge.setObjectName("fileBadge")
+        badge_layout = QVBoxLayout(self.file_badge)
+        badge_layout.setContentsMargins(10, 6, 10, 6)
+        badge_layout.setSpacing(2)
+        self.lbl_file_name = QLabel("")
+        self.lbl_file_name.setObjectName("fileNameLabel")
+        self.lbl_file_stats = QLabel("")
+        self.lbl_file_stats.setObjectName("fileStatsLabel")
+        badge_layout.addWidget(self.lbl_file_name)
+        badge_layout.addWidget(self.lbl_file_stats)
+        self.file_badge.hide()
+        left_layout.addWidget(self.file_badge)
+
+        # Progress status (shown only during background load)
         self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color: #6B7280; font-size: 12px; margin-top: 5px;")
+        self.lbl_status.setObjectName("mutedHint")
         self.lbl_status.hide()
         left_layout.addWidget(self.lbl_status)
 
         self.progress_bar = QProgressBar()
-        self.progress_bar.setFixedHeight(12)
         self.progress_bar.setTextVisible(False)
         self.progress_bar.hide()
         left_layout.addWidget(self.progress_bar)
 
-        self.group_view = QGroupBox("3D 视图设置")
-        vbox_view = QVBoxLayout()
-        self.cb_grid = QCheckBox("显示背景网格 (Grid)")
-        self.cb_grid.setChecked(True)
-        self.cb_grid.stateChanged.connect(self.update_plot)
-        vbox_view.addWidget(self.cb_grid)
-        self.cb_origin = QCheckBox("在 (0,0,0) 显示坐标系原点")
-        self.cb_origin.setChecked(True)
-        self.cb_origin.stateChanged.connect(self.update_plot)
-        vbox_view.addWidget(self.cb_origin)
-        self.group_view.setLayout(vbox_view)
-        left_layout.addWidget(self.group_view)
+        # 2) Organized Tabbed Workspace (no cramped nested scrollbar!)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_branches_tab(), "线缆分支")
+        self.tabs.addTab(self._build_settings_tab(), "参数与视图")
+        left_layout.addWidget(self.tabs, 1)
 
-        # 采样点密度与显示控制
-        self.group_nodes = QGroupBox("采样点密度与显示控制")
-        vbox_nodes = QVBoxLayout()
+        # 3) Pinned Bottom Export Card (always accessible!)
+        export_card = QFrame()
+        export_card.setObjectName("exportCard")
+        export_layout = QVBoxLayout(export_card)
+        export_layout.setContentsMargins(12, 10, 12, 10)
+        export_layout.setSpacing(8)
 
-        self.cb_show_nodes = QCheckBox("展示底层离散采样点 (Nodes)")
-        self.cb_show_nodes.setChecked(False)
-        self.cb_show_nodes.stateChanged.connect(self.update_plot)
-        vbox_nodes.addWidget(self.cb_show_nodes)
+        unit_row = QHBoxLayout()
+        unit_row.setSpacing(6)
+        lbl_unit = QLabel("单位换算:")
+        lbl_unit.setObjectName("sectionTitle")
+        self.combo_src = QComboBox()
+        self.combo_src.setView(QListView())
+        self.combo_src.setMinimumHeight(30)
+        self.combo_src.addItems(["mm", "cm", "m"])
+        lbl_arrow = QLabel("→")
+        lbl_arrow.setStyleSheet("color: #64748B; font-weight: bold;")
+        self.combo_tgt = QComboBox()
+        self.combo_tgt.setView(QListView())
+        self.combo_tgt.setMinimumHeight(30)
+        self.combo_tgt.addItems(["mm", "cm", "m"])
+        self.combo_src.currentIndexChanged.connect(lambda _i: self.update_ui_units(auto_fit=False))
+        self.combo_tgt.currentIndexChanged.connect(lambda _i: self.update_ui_units(auto_fit=False))
 
-        hbox_slider = QHBoxLayout()
-        lbl_density = QLabel("节点抽稀保留:")
+        unit_row.addWidget(lbl_unit)
+        unit_row.addWidget(self.combo_src, 1)
+        unit_row.addWidget(lbl_arrow)
+        unit_row.addWidget(self.combo_tgt, 1)
+        export_layout.addLayout(unit_row)
+
+        delim_row = QHBoxLayout()
+        delim_row.setSpacing(10)
+        lbl_delim = QLabel("分隔符:")
+        lbl_delim.setObjectName("sectionTitle")
+        delim_row.addWidget(lbl_delim)
+        self.radio_tab = QRadioButton("Tab (FEKO)")
+        self.radio_comma = QRadioButton("逗号")
+        self.radio_space = QRadioButton("空格")
+        self.radio_tab.setChecked(True)
+        self.btn_group = QButtonGroup(self)
+        self.btn_group.addButton(self.radio_tab)
+        self.btn_group.addButton(self.radio_comma)
+        self.btn_group.addButton(self.radio_space)
+        delim_row.addWidget(self.radio_tab)
+        delim_row.addWidget(self.radio_comma)
+        delim_row.addWidget(self.radio_space)
+        delim_row.addStretch()
+        export_layout.addLayout(delim_row)
+
+        self.export_card = export_card
+        self.export_card.setEnabled(False)
+        left_layout.addWidget(export_card)
+
+        self.btn_export = QPushButton("导出勾选分支为 TXT")
+        self.btn_export.setObjectName("exportButton")
+        self.btn_export.setCursor(Qt.PointingHandCursor)
+        self.btn_export.setEnabled(False)
+        self.btn_export.clicked.connect(self.export_ascii)
+        left_layout.addWidget(self.btn_export)
+
+        # Footer
+        footer_row = QHBoxLayout()
+        lbl_author = QLabel(f"© 2026 Developed by {APP_AUTHOR}")
+        lbl_author.setObjectName("mutedHint")
+        btn_about = QPushButton("关于工具")
+        btn_about.setObjectName("linkButton")
+        btn_about.setCursor(Qt.PointingHandCursor)
+        btn_about.clicked.connect(self.show_about)
+        footer_row.addWidget(lbl_author)
+        footer_row.addStretch()
+        footer_row.addWidget(btn_about)
+        left_layout.addLayout(footer_row)
+
+        splitter.addWidget(left_panel)
+
+        # ================= Right 3D CAD Viewport =================
+        right_panel = QFrame()
+        right_panel.setObjectName("viewportPanel")
+        view_layout = QVBoxLayout(right_panel)
+        view_layout.setContentsMargins(10, 10, 10, 10)
+        view_layout.setSpacing(8)
+
+        view_bar = QHBoxLayout()
+        view_bar.setSpacing(4)
+
+        btn_home = QPushButton("Home (F)")
+        btn_home.setObjectName("toolbarButton")
+        btn_home.setToolTip("重置等轴测并全图适配")
+        btn_home.clicked.connect(lambda: self.viewport.go_home(animate=True))
+        view_bar.addWidget(btn_home)
+
+        btn_fit = QPushButton("全图")
+        btn_fit.setObjectName("toolbarButton")
+        btn_fit.setToolTip("保持当前角度并适配全部可见分支 (双击中键)")
+        btn_fit.clicked.connect(lambda: self.viewport.fit_all(animate=True))
+        view_bar.addWidget(btn_fit)
+
+        view_bar.addWidget(self._make_vline())
+
+        for label, view_key, tip in [
+            ("前", "front", "前视图 (1)"),
+            ("后", "back", "后视图 (2)"),
+            ("左", "left", "左视图 (4)"),
+            ("右", "right", "右视图 (3)"),
+            ("顶", "top", "顶视图 (7)"),
+            ("底", "bottom", "底视图 (8)"),
+            ("等轴", "iso", "等轴测视图 (0)"),
+        ]:
+            btn = QPushButton(label)
+            btn.setObjectName("toolbarButton")
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _c=False, k=view_key: self.viewport.set_view(k))
+            view_bar.addWidget(btn)
+
+        view_bar.addStretch()
+
+        # Quick display toggles right where the user is looking!
+        self.btn_toggle_grid = QPushButton("网格")
+        self.btn_toggle_grid.setObjectName("toolbarButton")
+        self.btn_toggle_grid.setCheckable(True)
+        self.btn_toggle_grid.setChecked(True)
+        self.btn_toggle_grid.setToolTip("显示/隐藏背景网格")
+        self.btn_toggle_grid.toggled.connect(lambda c: self._set_grid_visible(c))
+        view_bar.addWidget(self.btn_toggle_grid)
+
+        self.btn_toggle_nodes = QPushButton("节点")
+        self.btn_toggle_nodes.setObjectName("toolbarButton")
+        self.btn_toggle_nodes.setCheckable(True)
+        self.btn_toggle_nodes.setChecked(False)
+        self.btn_toggle_nodes.setToolTip("显示/隐藏离散采样点")
+        self.btn_toggle_nodes.toggled.connect(lambda c: self._set_nodes_visible(c))
+        view_bar.addWidget(self.btn_toggle_nodes)
+
+        view_bar.addWidget(self._make_vline())
+
+        self.btn_proj = QPushButton("正交视图")
+        self.btn_proj.setObjectName("toolbarButton")
+        self.btn_proj.setCheckable(True)
+        self.btn_proj.setChecked(False)
+        self.btn_proj.setToolTip("切换正交 / 透视投影 (5)")
+        self.btn_proj.toggled.connect(self._on_projection_toggled)
+        view_bar.addWidget(self.btn_proj)
+
+        view_layout.addLayout(view_bar)
+
+        self.viewport = Viewport3DWidget(self)
+        self.viewport.branch_clicked.connect(self._on_viewport_branch_clicked)
+        view_layout.addWidget(self.viewport, 1)
+
+        splitter.addWidget(right_panel)
+        splitter.setSizes([400, 950])
+
+    @staticmethod
+    def _make_vline() -> QFrame:
+        line = QFrame()
+        line.setFrameShape(QFrame.VLine)
+        line.setStyleSheet("color: #CBD5E1; margin: 3px 4px;")
+        return line
+
+    def _build_branches_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setSpacing(10)
+
+        # DXF layer card (auto-hidden when viewing STEP files!)
+        self.card_layers = QFrame()
+        self.card_layers.setObjectName("softCard")
+        layer_layout = QVBoxLayout(self.card_layers)
+        layer_layout.setContentsMargins(10, 8, 10, 8)
+        layer_layout.setSpacing(6)
+
+        layer_hdr = QHBoxLayout()
+        lbl_layers = QLabel("DXF 图层过滤")
+        lbl_layers.setObjectName("sectionTitle")
+        btn_l_all = QPushButton("全选")
+        btn_l_all.setObjectName("miniButton")
+        btn_l_all.clicked.connect(self._select_all_layers)
+        btn_l_inv = QPushButton("反选")
+        btn_l_inv.setObjectName("miniButton")
+        btn_l_inv.clicked.connect(self._invert_layers)
+        layer_hdr.addWidget(lbl_layers)
+        layer_hdr.addStretch()
+        layer_hdr.addWidget(btn_l_all)
+        layer_hdr.addWidget(btn_l_inv)
+        layer_layout.addLayout(layer_hdr)
+
+        self.list_layers = QListWidget()
+        self.list_layers.setMaximumHeight(96)
+        self.list_layers.itemChanged.connect(lambda _item: self.rebuild_topology())
+        layer_layout.addWidget(self.list_layers)
+
+        self.card_layers.hide()
+        layout.addWidget(self.card_layers)
+
+        # Branch network card (gets the lion's share of height!)
+        branch_card = QFrame()
+        branch_card.setObjectName("softCard")
+        br_layout = QVBoxLayout(branch_card)
+        br_layout.setContentsMargins(10, 8, 10, 8)
+        br_layout.setSpacing(6)
+
+        br_hdr = QHBoxLayout()
+        lbl_br = QLabel("分支网络")
+        lbl_br.setObjectName("sectionTitle")
+        lbl_br_hint = QLabel("右键可重命名 / 反转 / 删除")
+        lbl_br_hint.setObjectName("mutedHint")
+        br_hdr.addWidget(lbl_br)
+        br_hdr.addWidget(lbl_br_hint)
+        br_hdr.addStretch()
+        br_layout.addLayout(br_hdr)
+
+        br_btns = QHBoxLayout()
+        br_btns.setSpacing(5)
+        self.btn_br_all = QPushButton("全选")
+        self.btn_br_all.setObjectName("miniButton")
+        self.btn_br_all.clicked.connect(self._select_all_branches)
+        self.btn_br_invert = QPushButton("反选")
+        self.btn_br_invert.setObjectName("miniButton")
+        self.btn_br_invert.clicked.connect(self._invert_branches)
+        self.btn_br_restore = QPushButton("恢复已删")
+        self.btn_br_restore.setObjectName("miniButton")
+        self.btn_br_restore.clicked.connect(self._restore_branches)
+        br_btns.addWidget(self.btn_br_all)
+        br_btns.addWidget(self.btn_br_invert)
+        br_btns.addWidget(self.btn_br_restore)
+        br_btns.addStretch()
+        br_layout.addLayout(br_btns)
+
+        self.list_branches = QListWidget()
+        self.list_branches.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_branches.customContextMenuRequested.connect(self._show_branch_context_menu)
+        self.list_branches.currentRowChanged.connect(self.on_branch_selected)
+        self.list_branches.itemChanged.connect(self._on_branch_item_changed)
+        br_layout.addWidget(self.list_branches, 1)
+
+        layout.addWidget(branch_card, 1)
+
+        # RDP downsampling card
+        self.card_nodes = QFrame()
+        self.card_nodes.setObjectName("softCard")
+        rdp_layout = QVBoxLayout(self.card_nodes)
+        rdp_layout.setContentsMargins(10, 8, 10, 8)
+        rdp_layout.setSpacing(6)
+
+        rdp_hdr = QHBoxLayout()
+        lbl_rdp = QLabel("RDP 曲率抽稀")
+        lbl_rdp.setObjectName("sectionTitle")
+        self.lbl_point_summary = QLabel("未加载")
+        self.lbl_point_summary.setObjectName("mutedHint")
+        rdp_hdr.addWidget(lbl_rdp)
+        rdp_hdr.addStretch()
+        rdp_hdr.addWidget(self.lbl_point_summary)
+        rdp_layout.addLayout(rdp_hdr)
+
+        slider_row = QHBoxLayout()
+        slider_row.setSpacing(8)
         self.slider_density = QSlider(Qt.Horizontal)
         self.slider_density.setRange(1, 100)
         self.slider_density.setValue(100)
         self.lbl_density_val = QLabel("100%")
         self.lbl_density_val.setFixedWidth(40)
-
+        self.lbl_density_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_density_val.setStyleSheet("font-weight: 700; color: #1D4ED8;")
         self.slider_density.valueChanged.connect(
             lambda v: self.lbl_density_val.setText(f"{v}%")
         )
-        self.slider_density.sliderReleased.connect(self.apply_density)
+        self.slider_density.sliderReleased.connect(lambda: self.apply_density(auto_fit=False))
+        slider_row.addWidget(self.slider_density, 1)
+        slider_row.addWidget(self.lbl_density_val)
+        rdp_layout.addLayout(slider_row)
 
-        hbox_slider.addWidget(lbl_density)
-        hbox_slider.addWidget(self.slider_density)
-        hbox_slider.addWidget(self.lbl_density_val)
+        lbl_rdp_tip = QLabel("优先剔除共线直线点，完整保留弯道与首尾端点。")
+        lbl_rdp_tip.setObjectName("mutedHint")
+        rdp_layout.addWidget(lbl_rdp_tip)
 
-        vbox_nodes.addLayout(hbox_slider)
-        self.group_nodes.setLayout(vbox_nodes)
-        left_layout.addWidget(self.group_nodes)
-        self.group_nodes.setEnabled(False)
+        self.card_nodes.setEnabled(False)
+        layout.addWidget(self.card_nodes)
+        return page
 
-        self.label_list = QLabel("识别到的分支网络 (点击列表项可高亮):")
-        self.label_list.setStyleSheet("margin-top: 10px; font-weight: bold; color: #374151;")
-        left_layout.addWidget(self.label_list)
+    def _build_settings_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
-        self.list_branches = QListWidget()
-        self.list_branches.currentRowChanged.connect(self.on_branch_selected)
-        left_layout.addWidget(self.list_branches)
+        page = QWidget()
+        page.setStyleSheet("background: transparent;")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 2, 2, 2)
+        layout.setSpacing(10)
 
-        self.group_settings = QGroupBox("FEKO 导出设定 (ASCII)")
-        vbox_settings = QVBoxLayout()
+        # Topology tolerance card
+        self.card_topo = QFrame()
+        self.card_topo.setObjectName("softCard")
+        self.card_topo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        topo_layout = QVBoxLayout(self.card_topo)
+        topo_layout.setContentsMargins(12, 12, 12, 12)
+        topo_layout.setSpacing(10)
 
-        hbox_scale = QHBoxLayout()
-        lbl_src = QLabel("源文件:")
-        self.combo_src = QComboBox()
-        self.combo_src.addItems(["mm", "cm", "m"])
-        self.combo_src.setCurrentIndex(0)
-        lbl_tgt = QLabel("➡ 导出至:")
-        self.combo_tgt = QComboBox()
-        self.combo_tgt.addItems(["mm", "cm", "m"])
-        self.combo_tgt.setCurrentIndex(0)
+        lbl_topo = QLabel("拓扑容差与过滤")
+        lbl_topo.setObjectName("sectionTitle")
+        topo_layout.addWidget(lbl_topo)
 
-        self.combo_src.currentIndexChanged.connect(self.update_ui_units)
-        self.combo_tgt.currentIndexChanged.connect(self.update_ui_units)
+        self.cb_auto_tol = QCheckBox("自动计算无量纲吸附容差 (按模型尺寸)")
+        self.cb_auto_tol.setChecked(True)
+        self.cb_auto_tol.stateChanged.connect(self._on_auto_tol_toggled)
+        topo_layout.addWidget(self.cb_auto_tol)
 
-        hbox_scale.addWidget(lbl_src)
-        hbox_scale.addWidget(self.combo_src)
-        hbox_scale.addWidget(lbl_tgt)
-        hbox_scale.addWidget(self.combo_tgt)
-        vbox_settings.addLayout(hbox_scale)
+        tol_row = QHBoxLayout()
+        tol_row.setSpacing(8)
+        lbl_tol = QLabel("端点吸附容差:")
+        lbl_tol.setMinimumWidth(88)
+        tol_row.addWidget(lbl_tol)
+        self.spin_tol = QDoubleSpinBox()
+        self.spin_tol.setMinimumHeight(30)
+        self.spin_tol.setDecimals(6)
+        self.spin_tol.setRange(0.0, 10000.0)
+        self.spin_tol.setSingleStep(0.001)
+        self.spin_tol.setValue(0.01)
+        self.spin_tol.setEnabled(False)
+        self.spin_tol.valueChanged.connect(self._on_manual_topo_changed)
+        tol_row.addWidget(self.spin_tol, 1)
+        topo_layout.addLayout(tol_row)
 
-        self.radio_comma = QRadioButton("Comma (逗号)")
-        self.radio_tab = QRadioButton("Tab (制表符, FEKO默认)")
-        self.radio_space = QRadioButton("Space (空格)")
-        self.radio_tab.setChecked(True)
+        frag_row = QHBoxLayout()
+        frag_row.setSpacing(8)
+        lbl_frag = QLabel("短碎片过滤 (%):")
+        lbl_frag.setMinimumWidth(88)
+        frag_row.addWidget(lbl_frag)
+        self.spin_min_ratio = QDoubleSpinBox()
+        self.spin_min_ratio.setMinimumHeight(30)
+        self.spin_min_ratio.setDecimals(2)
+        self.spin_min_ratio.setRange(0.0, 50.0)
+        self.spin_min_ratio.setSingleStep(0.1)
+        self.spin_min_ratio.setValue(0.0)
+        self.spin_min_ratio.valueChanged.connect(self._on_manual_topo_changed)
+        frag_row.addWidget(self.spin_min_ratio, 1)
+        topo_layout.addLayout(frag_row)
 
-        self.btn_group = QButtonGroup(self)
-        self.btn_group.addButton(self.radio_comma)
-        self.btn_group.addButton(self.radio_tab)
-        self.btn_group.addButton(self.radio_space)
-        vbox_settings.addWidget(self.radio_comma)
-        vbox_settings.addWidget(self.radio_tab)
-        vbox_settings.addWidget(self.radio_space)
-        self.group_settings.setLayout(vbox_settings)
-        left_layout.addWidget(self.group_settings)
-        self.group_settings.setEnabled(False)
-
-        self.btn_export = QPushButton("批量导出独立 TXT 文件")
-        self.btn_export.setFixedHeight(50)
-        self.btn_export.setFont(bold_font)
-        self.btn_export.setEnabled(False)
-        self.btn_export.clicked.connect(self.export_ascii)
-        left_layout.addWidget(self.btn_export)
-
-        footer_layout = QHBoxLayout()
-        lbl_author = QLabel(f"© 2026 Developed by {APP_AUTHOR}")
-        lbl_author.setStyleSheet("color: #9CA3AF; font-size: 11px;")
-
-        btn_about = QPushButton("关于工具")
-        btn_about.setCursor(Qt.PointingHandCursor)
-        btn_about.setStyleSheet(
-            "background: transparent; color: #3B82F6; font-size: 11px; border: none; padding: 0;"
+        lbl_topo_tip = QLabel(
+            "设为 0% 可保留所有真实短支线与端子引线；\n模型存在较大缝隙时可取消自动并手动调大容差。"
         )
-        btn_about.clicked.connect(self.show_about)
+        lbl_topo_tip.setObjectName("mutedHint")
+        lbl_topo_tip.setWordWrap(True)
+        lbl_topo_tip.setMinimumHeight(34)
+        lbl_topo_tip.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        topo_layout.addWidget(lbl_topo_tip)
 
-        footer_layout.addWidget(lbl_author)
-        footer_layout.addStretch()
-        footer_layout.addWidget(btn_about)
-        left_layout.addLayout(footer_layout)
+        self.card_topo.setEnabled(False)
+        layout.addWidget(self.card_topo)
 
-        splitter.addWidget(left_panel)
+        # 3D view options card
+        view_card = QFrame()
+        view_card.setObjectName("softCard")
+        view_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        v_layout = QVBoxLayout(view_card)
+        v_layout.setContentsMargins(12, 12, 12, 12)
+        v_layout.setSpacing(10)
 
-        right_panel = QFrame()
-        right_panel.setStyleSheet("background-color: #FFFFFF; border-radius: 8px;")
-        view_layout = QVBoxLayout(right_panel)
-        view_layout.setContentsMargins(10, 10, 10, 10)
+        lbl_view = QLabel("3D 视图显示")
+        lbl_view.setObjectName("sectionTitle")
+        v_layout.addWidget(lbl_view)
 
-        self.figure = Figure(facecolor="white")
-        self.canvas = FigureCanvas(self.figure)
-        self.ax = self.figure.add_subplot(111, projection="3d")
-        self._style_3d_axes()
+        self.cb_grid = QCheckBox("显示背景网格 (Grid)")
+        self.cb_grid.setChecked(True)
+        self.cb_grid.toggled.connect(lambda c: self._set_grid_visible(c))
+        v_layout.addWidget(self.cb_grid)
 
-        self.toolbar = NavigationToolbar(self.canvas, self)
-        self.toolbar.setStyleSheet("background-color: white; border: none;")
+        self.cb_origin = QCheckBox("在 (0,0,0) 显示坐标系原点")
+        self.cb_origin.setChecked(True)
+        self.cb_origin.toggled.connect(lambda c: self.viewport.set_display_options(show_origin=c))
+        v_layout.addWidget(self.cb_origin)
 
-        view_layout.addWidget(self.toolbar)
-        view_layout.addWidget(self.canvas)
+        self.cb_show_nodes = QCheckBox("展示底层离散采样点 (Nodes)")
+        self.cb_show_nodes.setChecked(False)
+        self.cb_show_nodes.toggled.connect(lambda c: self._set_nodes_visible(c))
+        v_layout.addWidget(self.cb_show_nodes)
 
-        splitter.addWidget(right_panel)
-        splitter.setSizes([380, 900])
+        layout.addWidget(view_card)
+        layout.addStretch(1)
 
-    def _style_3d_axes(self):
-        self.ax.set_facecolor("white")
-        self.ax.xaxis.pane.fill = False
-        self.ax.yaxis.pane.fill = False
-        self.ax.zaxis.pane.fill = False
-        self.ax.xaxis.pane.set_edgecolor("#E5E7EB")
-        self.ax.yaxis.pane.set_edgecolor("#E5E7EB")
-        self.ax.zaxis.pane.set_edgecolor("#E5E7EB")
+        scroll.setWidget(page)
+        return scroll
+
+    # ================= Drag & Drop Support =================
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    ext = os.path.splitext(url.toLocalFile())[1].lower()
+                    if ext in _SUPPORTED_EXTS:
+                        self.viewport.set_drag_highlight(True)
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.viewport.set_drag_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self.viewport.set_drag_highlight(False)
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                path = url.toLocalFile()
+                ext = os.path.splitext(path)[1].lower()
+                if ext in _SUPPORTED_EXTS:
+                    self._start_import(path)
+                    return
+
+    # ================= View & Display Sync =================
+    def _set_grid_visible(self, visible: bool):
+        self.cb_grid.blockSignals(True)
+        self.btn_toggle_grid.blockSignals(True)
+        self.cb_grid.setChecked(visible)
+        self.btn_toggle_grid.setChecked(visible)
+        self.cb_grid.blockSignals(False)
+        self.btn_toggle_grid.blockSignals(False)
+        self.viewport.set_display_options(show_grid=visible)
+
+    def _set_nodes_visible(self, visible: bool):
+        self.cb_show_nodes.blockSignals(True)
+        self.btn_toggle_nodes.blockSignals(True)
+        self.cb_show_nodes.setChecked(visible)
+        self.btn_toggle_nodes.setChecked(visible)
+        self.cb_show_nodes.blockSignals(False)
+        self.btn_toggle_nodes.blockSignals(False)
+        self.viewport.set_display_options(show_nodes=visible)
+
+    def _on_projection_toggled(self, is_persp: bool):
+        self.btn_proj.setText("透视视图" if is_persp else "正交视图")
+        self.viewport.set_display_options(perspective=is_persp)
+
+    def _on_viewport_branch_clicked(self, idx: int):
+        self.active_branch_idx = idx
+        self.list_branches.blockSignals(True)
+        if 0 <= idx < self.list_branches.count():
+            self.list_branches.setCurrentRow(idx)
+        else:
+            self.list_branches.clearSelection()
+            self.list_branches.setCurrentRow(-1)
+        self.list_branches.blockSignals(False)
+        self.viewport.set_active_branch(idx)
 
     def show_about(self):
         dialog = AboutDialog(self)
-        dialog.exec_()
+        dialog.exec()
 
-    def apply_density(self):
+    # ================= Layer Controls =================
+    def _populate_layers(self):
+        self.list_layers.blockSignals(True)
+        self.list_layers.clear()
+        for layer in self.layers:
+            item = QListWidgetItem(layer)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+            self.list_layers.addItem(item)
+        self.list_layers.blockSignals(False)
+
+        is_dxf = self.file_type == ".dxf" and len(self.layers) > 0
+        self.card_layers.setVisible(is_dxf)
+
+    def _selected_layers(self):
+        if self.list_layers.count() == 0:
+            return None
+        return {
+            self.list_layers.item(i).text()
+            for i in range(self.list_layers.count())
+            if self.list_layers.item(i).checkState() == Qt.Checked
+        }
+
+    def _select_all_layers(self):
+        self.list_layers.blockSignals(True)
+        for i in range(self.list_layers.count()):
+            self.list_layers.item(i).setCheckState(Qt.Checked)
+        self.list_layers.blockSignals(False)
+        self.rebuild_topology()
+
+    def _invert_layers(self):
+        self.list_layers.blockSignals(True)
+        for i in range(self.list_layers.count()):
+            item = self.list_layers.item(i)
+            item.setCheckState(
+                Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked
+            )
+        self.list_layers.blockSignals(False)
+        self.rebuild_topology()
+
+    # ================= Topology Controls =================
+    def _on_auto_tol_toggled(self):
+        auto = self.cb_auto_tol.isChecked()
+        self.spin_tol.setEnabled(not auto)
+        self.rebuild_topology()
+
+    def _on_manual_topo_changed(self):
+        if self.raw_records:
+            self.rebuild_topology()
+
+    def rebuild_topology(self, auto_fit: bool = False):
+        if not self.raw_records:
+            return
+
+        allowed = self._selected_layers()
+        if allowed is None:
+            raw_edges = [r.points for r in self.raw_records]
+        else:
+            raw_edges = [r.points for r in self.raw_records if r.layer in allowed]
+
+        if not raw_edges:
+            self._base_branches = []
+            self.original_branches = []
+            self.branches = []
+            self.branch_names = []
+            self.branch_checked = []
+            self.active_branch_idx = -1
+            self.list_branches.clear()
+            self._update_export_button()
+            self._update_file_summary()
+            self._sync_viewport(auto_fit=False)
+            return
+
+        auto_tol = default_snap_tolerance(raw_edges)
+        if self.cb_auto_tol.isChecked():
+            self.spin_tol.blockSignals(True)
+            self.spin_tol.setValue(auto_tol)
+            self.spin_tol.blockSignals(False)
+            snap_tol = auto_tol
+        else:
+            snap_tol = self.spin_tol.value()
+
+        min_ratio = self.spin_min_ratio.value() / 100.0
+        rebuilt = build_topology(
+            raw_edges,
+            snap_tol=snap_tol,
+            min_branch_ratio=min_ratio,
+        )
+        self._base_branches = [list(b) for b in rebuilt]
+        self.original_branches = [list(b) for b in rebuilt]
+        self.branch_names = [f"分支 {i + 1}" for i in range(len(rebuilt))]
+        self.branch_checked = [True] * len(rebuilt)
+        self.active_branch_idx = -1
+        self._update_export_button()
+        self.apply_density(auto_fit=auto_fit)
+
+    # ================= Branch List & Context Menu =================
+    def _on_branch_item_changed(self, item: QListWidgetItem):
+        row = self.list_branches.row(item)
+        if 0 <= row < len(self.branch_checked):
+            self.branch_checked[row] = item.checkState() == Qt.Checked
+            self._update_export_button()
+            self._update_file_summary()
+            self._sync_viewport(auto_fit=False)
+
+    def _select_all_branches(self):
+        self.branch_checked = [True] * len(self.original_branches)
+        self.update_ui_units(auto_fit=False)
+        self._update_export_button()
+
+    def _invert_branches(self):
+        self.branch_checked = [not c for c in self.branch_checked]
+        self.update_ui_units(auto_fit=False)
+        self._update_export_button()
+
+    def _restore_branches(self):
+        if not self._base_branches:
+            return
+        self.original_branches = [list(b) for b in self._base_branches]
+        self.branch_names = [f"分支 {i + 1}" for i in range(len(self.original_branches))]
+        self.branch_checked = [True] * len(self.original_branches)
+        self.active_branch_idx = -1
+        self.apply_density(auto_fit=False)
+        self._update_export_button()
+
+    def _show_branch_context_menu(self, pos):
+        item = self.list_branches.itemAt(pos)
+        if item is None:
+            return
+        idx = self.list_branches.row(item)
+        if not (0 <= idx < len(self.original_branches)):
+            return
+
+        menu = QMenu(self)
+        act_fit = menu.addAction("聚焦至此分支 (Fit)")
+        act_rename = menu.addAction("重命名分支")
+        act_reverse = menu.addAction("反转起止方向 (起点 ↔ 终点)")
+        menu.addSeparator()
+        act_delete = menu.addAction("删除此分支")
+
+        chosen = menu.exec(self.list_branches.mapToGlobal(pos))
+        if chosen == act_fit:
+            self.list_branches.setCurrentRow(idx)
+            self.viewport.fit_branch(idx, animate=True)
+        elif chosen == act_rename:
+            new_name, ok = QInputDialog.getText(
+                self, "重命名分支", "请输入新的分支名称:", text=self.branch_names[idx]
+            )
+            if ok and new_name.strip():
+                self.branch_names[idx] = new_name.strip()
+                self.update_ui_units(auto_fit=False)
+        elif chosen == act_reverse:
+            self.original_branches[idx] = list(reversed(self.original_branches[idx]))
+            self.apply_density(auto_fit=False)
+        elif chosen == act_delete:
+            self.original_branches.pop(idx)
+            self.branch_names.pop(idx)
+            self.branch_checked.pop(idx)
+            if self.active_branch_idx == idx:
+                self.active_branch_idx = -1
+            elif self.active_branch_idx > idx:
+                self.active_branch_idx -= 1
+            self.apply_density(auto_fit=False)
+            self._update_export_button()
+
+    def _update_export_button(self):
+        checked_count = sum(1 for c in self.branch_checked if c)
+        self.btn_export.setEnabled(checked_count > 0)
+        if checked_count > 0:
+            self.btn_export.setText(f"导出勾选分支为 TXT  ({checked_count} 条)")
+        else:
+            self.btn_export.setText("导出勾选分支为 TXT")
+
+    def _update_file_summary(self):
+        total_orig = sum(len(b) for b in self.original_branches)
+        total_cur = sum(len(b) for b in self.branches)
+        visible_pts = sum(
+            len(self.branches[i])
+            for i in range(len(self.branches))
+            if i < len(self.branch_checked) and self.branch_checked[i]
+        )
+        checked_count = sum(1 for c in self.branch_checked if c)
+        self.lbl_point_summary.setText(
+            f"共 {total_cur} / {total_orig} 点" if total_orig else "未加载"
+        )
+        if self.current_file_path:
+            fname = os.path.basename(self.current_file_path)
+            self.lbl_file_name.setText(f"当前模型: {fname}")
+            self.file_badge.setToolTip(self.current_file_path)
+            stats = f"已选 {checked_count}/{len(self.branches)} 条分支  ·  可见 {visible_pts} 点"
+            if self.unit_note:
+                stats = f"{stats}\n{self.unit_note}"
+            self.lbl_file_stats.setText(stats)
+            self.file_badge.show()
+
+    # ================= Density & Units =================
+    def apply_density(self, auto_fit: bool = False):
         if not self.original_branches:
+            self.branches = []
+            self.list_branches.clear()
+            self._update_file_summary()
+            self._sync_viewport(auto_fit=False)
             return
         self.branches = downsample_branches(
             self.original_branches, self.slider_density.value()
         )
-        self.update_ui_units()
+        self.update_ui_units(auto_fit=auto_fit)
 
     def _get_current_scale(self):
         src_unit = self.combo_src.currentText()
         tgt_unit = self.combo_tgt.currentText()
         return get_scale_factor(src_unit, tgt_unit), tgt_unit
 
-    def update_ui_units(self):
+    def update_ui_units(self, auto_fit: bool = False):
         if not self.branches:
+            self.list_branches.clear()
+            self._update_file_summary()
+            self._sync_viewport(auto_fit=False)
             return
 
         self.list_branches.blockSignals(True)
@@ -270,15 +833,33 @@ class MainWindow(QMainWindow):
 
         for i, branch in enumerate(self.branches):
             length = calc_branch_length(branch) * scale
-            self.list_branches.addItem(f"分支 {i + 1}  (长度: {length:.2f} {tgt_unit})")
+            name = self.branch_names[i] if i < len(self.branch_names) else f"分支 {i + 1}"
+            item = QListWidgetItem(f"{name}  ({length:.2f} {tgt_unit} · {len(branch)} 点)")
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            checked = self.branch_checked[i] if i < len(self.branch_checked) else True
+            item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            self.list_branches.addItem(item)
 
         if 0 <= old_idx < self.list_branches.count():
             self.list_branches.setCurrentRow(old_idx)
             self.active_branch_idx = old_idx
 
         self.list_branches.blockSignals(False)
-        self.update_plot()
+        self._update_file_summary()
+        self._sync_viewport(auto_fit=auto_fit)
 
+    def _sync_viewport(self, auto_fit: bool = False):
+        scale, tgt_unit = self._get_current_scale()
+        self.viewport.set_scene(
+            self.branches,
+            scale=scale,
+            unit=tgt_unit,
+            visible_mask=self.branch_checked,
+            active_idx=self.active_branch_idx,
+            auto_fit=auto_fit,
+        )
+
+    # ================= File Import =================
     def import_file(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
@@ -288,11 +869,17 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
+        self._start_import(file_path)
 
+    def _start_import(self, file_path: str):
+        self.current_file_path = file_path
         self.btn_import.setEnabled(False)
         self.btn_export.setEnabled(False)
-        self.group_nodes.setEnabled(False)
+        self.card_nodes.setEnabled(False)
+        self.card_topo.setEnabled(False)
+        self.card_layers.hide()
         self.list_branches.clear()
+        self.list_layers.clear()
         self.active_branch_idx = -1
 
         self.lbl_status.setText("准备加载...")
@@ -314,11 +901,34 @@ class MainWindow(QMainWindow):
         self._reset_ui_state()
         QMessageBox.critical(self, "解析错误", err_msg)
 
-    def on_parsing_finished(self, branches):
-        self.original_branches = branches
-        self.group_settings.setEnabled(True)
-        self.btn_export.setEnabled(True)
-        self.group_nodes.setEnabled(True)
+    def on_parsing_finished(self, result):
+        self.raw_records = result["records"]
+        self.layers = result["layers"]
+        self.file_type = result["file_type"]
+        loaded_branches = result["branches"]
+        detected_unit = result.get("detected_unit")
+        self.unit_note = result.get("unit_note", "")
+
+        # Auto-select source unit when reliably detected from file metadata.
+        if detected_unit in ("mm", "cm", "m"):
+            idx = self.combo_src.findText(detected_unit)
+            if idx >= 0:
+                self.combo_src.blockSignals(True)
+                self.combo_src.setCurrentIndex(idx)
+                self.combo_src.blockSignals(False)
+
+        self._base_branches = [list(b) for b in loaded_branches]
+        self.original_branches = [list(b) for b in loaded_branches]
+        self.branch_names = [f"分支 {i + 1}" for i in range(len(loaded_branches))]
+        self.branch_checked = [True] * len(loaded_branches)
+        self.active_branch_idx = -1
+
+        self.export_card.setEnabled(True)
+        self.card_nodes.setEnabled(True)
+        self.card_topo.setEnabled(True)
+        self._update_export_button()
+
+        self._populate_layers()
 
         self.slider_density.blockSignals(True)
         self.slider_density.setValue(100)
@@ -326,7 +936,15 @@ class MainWindow(QMainWindow):
         self.slider_density.blockSignals(False)
 
         self._reset_ui_state()
-        self.apply_density()
+
+        if self.cb_auto_tol.isChecked():
+            auto_tol = default_snap_tolerance([r.points for r in self.raw_records])
+            self.spin_tol.blockSignals(True)
+            self.spin_tol.setValue(auto_tol)
+            self.spin_tol.blockSignals(False)
+
+        self.tabs.setCurrentIndex(0)
+        self.apply_density(auto_fit=True)
 
     def _reset_ui_state(self):
         self.btn_import.setEnabled(True)
@@ -335,105 +953,17 @@ class MainWindow(QMainWindow):
 
     def on_branch_selected(self, index):
         self.active_branch_idx = index
-        self.update_plot()
+        self.viewport.set_active_branch(index)
 
-    def update_plot(self):
-        self.ax.clear()
-        self._style_3d_axes()
-
-        scale, tgt_unit = self._get_current_scale()
-
-        axis_len = 10.0 * scale
-        if self.branches:
-            all_pts = [pt for b in self.branches for pt in b]
-            max_val = (
-                max(max(abs(pt[0]), abs(pt[1]), abs(pt[2])) for pt in all_pts) * scale
-            )
-            axis_len = max_val * 0.15 if max_val > 0 else 10.0 * scale
-
-        if self.cb_grid.isChecked():
-            self.ax.grid(color="#F3F4F6", linestyle="-", linewidth=1)
-            self.ax.set_xlabel(f"X Axis ({tgt_unit})", color="#6B7280")
-            self.ax.set_ylabel(f"Y Axis ({tgt_unit})", color="#6B7280")
-            self.ax.set_zlabel(f"Z Axis ({tgt_unit})", color="#6B7280")
-            self.ax.set_axis_on()
-        else:
-            self.ax.grid(False)
-            self.ax.set_axis_off()
-
-        self.ax.set_title("3D 拓扑空间网络预览", color="#374151", fontweight="bold", pad=15)
-
-        if self.cb_origin.isChecked():
-            self.ax.plot([0, axis_len], [0, 0], [0, 0], color="red", linewidth=2.5, zorder=10)
-            self.ax.plot([0, 0], [0, axis_len], [0, 0], color="green", linewidth=2.5, zorder=10)
-            self.ax.plot([0, 0], [0, 0], [0, axis_len], color="blue", linewidth=2.5, zorder=10)
-            self.ax.text(axis_len * 1.1, 0, 0, "X", color="red", fontweight="bold")
-            self.ax.text(0, axis_len * 1.1, 0, "Y", color="green", fontweight="bold")
-            self.ax.text(0, 0, axis_len * 1.1, "Z", color="blue", fontweight="bold")
-
-        show_nodes = self.cb_show_nodes.isChecked()
-        marker_style = "o" if show_nodes else "None"
-        m_size = 4 if show_nodes else 0
-
-        for i, branch in enumerate(self.branches):
-            xs = [p[0] * scale for p in branch]
-            ys = [p[1] * scale for p in branch]
-            zs = [p[2] * scale for p in branch]
-
-            if self.active_branch_idx == -1:
-                self.ax.plot(
-                    xs,
-                    ys,
-                    zs,
-                    color="#3B82F6",
-                    linewidth=2.5,
-                    marker=marker_style,
-                    markersize=m_size,
-                    markeredgecolor="none",
-                    markerfacecolor="#1E3A8A",
-                )
-            elif self.active_branch_idx == i:
-                self.ax.plot(
-                    xs,
-                    ys,
-                    zs,
-                    color="#EF4444",
-                    linewidth=4.0,
-                    zorder=5,
-                    marker=marker_style,
-                    markersize=m_size + 1,
-                    markeredgecolor="none",
-                    markerfacecolor="#7F1D1D",
-                )
-                self.ax.plot(
-                    [xs[0], xs[-1]],
-                    [ys[0], ys[-1]],
-                    [zs[0], zs[-1]],
-                    color="#EF4444",
-                    marker="o",
-                    markersize=6,
-                    markeredgecolor="white",
-                    linestyle="None",
-                    zorder=6,
-                )
-            else:
-                self.ax.plot(
-                    xs,
-                    ys,
-                    zs,
-                    color="#D1D5DB",
-                    linewidth=1.5,
-                    linestyle="--",
-                    alpha=0.5,
-                )
-
-        try:
-            self.ax.set_box_aspect([1, 1, 1])
-        except Exception:
-            pass
-        self.canvas.draw()
-
+    # ================= Export =================
     def export_ascii(self):
+        selected_indices = [
+            i for i, checked in enumerate(self.branch_checked) if checked and i < len(self.branches)
+        ]
+        if not selected_indices:
+            QMessageBox.warning(self, "提示", "请至少勾选一条需要导出的分支。")
+            return
+
         save_path, _ = QFileDialog.getSaveFileName(
             self, "保存路径点阵", "cable_path.txt", "Text Files (*.txt)"
         )
@@ -449,13 +979,23 @@ class MainWindow(QMainWindow):
             else " "
         )
 
+        export_branches = [self.branches[i] for i in selected_indices]
+        export_names = [self.branch_names[i] for i in selected_indices]
+
         try:
-            written = export_branches_ascii(self.branches, save_path, scale, delimiter)
-            QMessageBox.information(
-                self,
-                "导出成功",
-                f"成功分离并导出了 {len(written)} 个独立的 TXT 文件！\n"
-                f"(所有坐标数据已转换为 {tgt_unit})",
+            written = export_branches_ascii(
+                export_branches, save_path, scale, delimiter, branch_names=export_names
             )
+            out_dir = os.path.dirname(os.path.abspath(written[0]))
+            msg = QMessageBox(self)
+            msg.setIcon(QMessageBox.Information)
+            msg.setWindowTitle("导出成功")
+            msg.setText(f"成功导出 {len(written)} 个 TXT 文件（单位: {tgt_unit}）。")
+            msg.setInformativeText(f"输出目录: {out_dir}")
+            btn_open = msg.addButton("打开输出文件夹", QMessageBox.ActionRole)
+            msg.addButton("确定", QMessageBox.AcceptRole)
+            msg.exec()
+            if msg.clickedButton() == btn_open:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(out_dir))
         except Exception as e:
             QMessageBox.critical(self, "错误", f"导出文件失败:\n{e}")

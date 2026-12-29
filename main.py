@@ -1,9 +1,9 @@
 import ctypes
 import sys
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont
-from PyQt5.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import QApplication
 
 from cable2feko import APP_ID
 from cable2feko.ui.main_window import MainWindow
@@ -15,15 +15,18 @@ def main() -> None:
     except Exception:
         pass
 
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+    # Qt 6 enables high-DPI scaling by default; PassThrough keeps 125%/150% displays razor-sharp.
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
 
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     app.setFont(QFont("Microsoft YaHei", 9))
 
     window = MainWindow()
-    window.show()
-    sys.exit(app.exec_())
+    window.showMaximized()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
